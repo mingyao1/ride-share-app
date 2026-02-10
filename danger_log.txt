@@ -1,0 +1,83 @@
+Danger Log — Django Ride-Sharing App
+
+
+Security
+--------
+
+- Hardcoded SECRET_KEY and DB password
+   The Django SECRET_KEY and the Postgres password ("postgres") are
+   committed in plaintext in settings.py and docker-compose.yml.
+   What if someone reads our repo? They could forge session cookies or
+   connect directly to our database. In a real deployment these should
+   come from environment variables or a secrets manager.
+
+- DEBUG = True
+   We left DEBUG on so we could see errors during development. What if
+   this stays on in production? Django shows full stack traces (including
+   settings and DB credentials) to anyone who hits an error page. Should
+   be toggled via an env var.
+
+- No password strength enforcement on registration
+   Our register endpoint doesn't run Django's password validators, so
+   a user can sign up with password "1". What if someone brute-forces
+   weak accounts? We should call validate_password() before create_user().
+
+- No rate limiting on login
+   There's nothing stopping someone from trying thousands of passwords
+   against /api/login/. A production app would need rate limiting
+   (e.g., nginx limit_req or django-ratelimit).
+
+
+Resilience
+----------
+
+- Race condition when creating/joining rides
+   When a user creates a ride, we first check whether they already have
+   an active ride, then create the new one — but those two steps aren't
+   inside a single atomic block with row locking. What if two requests
+   hit at the same time and both pass the check? The user could end up
+   with two active rides. The join_ride and claim_ride paths do use
+   select_for_update(), but ride creation doesn't.
+
+- Email failures are swallowed silently
+   If sending a notification email fails (bad config, SMTP down, etc.),
+   we log the error but the ride still transitions to CONFIRMED. What
+   if a user never gets the email telling them their ride was confirmed?
+   They'd have no idea. A retry queue or at least a user-facing warning
+   would help.
+
+- Dev server in production (runserver.sh)
+   We run `manage.py runserver` in a while-true loop as our "production"
+   server. It's single-threaded and auto-reloads on code changes. What
+   if it crashes repeatedly? The loop hides the problem. A real
+   deployment should use gunicorn or uWSGI.
+
+- N+1 queries in ride search
+   Ride.total_passengers is a model property that queries the DB each
+   time. When the driver search loops through all open rides, each
+   iteration fires a separate query for sharers. What if there are
+   thousands of open rides? Performance would tank. We could fix this
+   with prefetch_related or a database annotation.
+
+
+Scalability
+-----------
+
+- Driver search filters in Python, not in the DB
+    The driver search loads all OPEN rides and then filters by vehicle
+    type, special requests, and capacity in a Python loop. What if the
+    rides table grows large? This won't scale. We should push more
+    filters into the queryset.
+
+- No pagination
+    Endpoints like /api/my-rides/ and /api/rides/search/ return every
+    matching ride in one response. What if a user has hundreds of past
+    rides? The response becomes huge. Adding limit/offset pagination
+    would keep responses small.
+
+- Destination matching is exact string comparison
+    Sharer search matches destination with `ride.destination == destination`.
+    "Duke University" vs "duke university" vs "Duke Univ" are all
+    treated as different. What if users type the same place differently?
+    They'd never find each other's rides. Case-insensitive or fuzzy
+    matching would improve this.
